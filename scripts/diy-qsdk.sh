@@ -40,7 +40,7 @@ fetch_ref "$PASSWALL2_REPO" "$PASSWALL2_REF" "$WORK_TMP/passwall2"
 fetch_ref "$PASSWALL_PKGS_REPO" "$PASSWALL_PKGS_REF" "$WORK_TMP/passwall-packages"
 
 test -f "$WORK_TMP/passwall2/luci-app-passwall2/Makefile"
-for p in xray-core v2ray-geodata geoview; do
+for p in xray-core v2ray-geodata geoview chinadns-ng; do
     test -f "$WORK_TMP/passwall-packages/$p/Makefile"
 done
 
@@ -97,21 +97,61 @@ if ! grep -q "option prefer_nft '0'" package/luci-app-passwall2/root/usr/share/p
     exit 1
 fi
 
+# 允许在 _balancing 节点通过 UCI 的 probeTimeout / probeSampling 启用 burstObservatory，
+# 从而在单节点链式 fallback（leastPing）下实现自定义延迟超时（如 5m / 800ms）且不强行分流（expected>=2）。
+# 未设置 probeTimeout 时行为与上游完全一致。
+python3 - package/luci-app-passwall2/luasrc/passwall2/util_xray.lua <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding='utf-8')
+old = '''\t\t\tif _node.balancingStrategy == "leastLoad" then
+\t\t\t\tburstObservatory = burstObservatory or {
+\t\t\t\t\tsubjectSelector = { "blc-" },
+\t\t\t\t\tpingConfig = {
+\t\t\t\t\t\tdestination = _node.useCustomProbeUrl and _node.probeUrl or nil,
+\t\t\t\t\t\tinterval = t,
+\t\t\t\t\t\tsampling = 3,
+\t\t\t\t\t\ttimeout = "5s"
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\telse'''
+new = '''\t\t\tif _node.balancingStrategy == "leastLoad" or (_node.probeTimeout and _node.probeTimeout ~= "") then
+\t\t\t\tburstObservatory = burstObservatory or {
+\t\t\t\t\tsubjectSelector = { "blc-" },
+\t\t\t\t\tpingConfig = {
+\t\t\t\t\t\tdestination = (_node.useCustomProbeUrl == "1" and _node.probeUrl and _node.probeUrl ~= "") and _node.probeUrl or "http://www.gstatic.com/generate_204",
+\t\t\t\t\t\tinterval = t,
+\t\t\t\t\t\tsampling = tonumber(_node.probeSampling) or ((_node.balancingStrategy == "leastLoad") and 3 or 1),
+\t\t\t\t\t\ttimeout = (_node.probeTimeout and _node.probeTimeout ~= "") and _node.probeTimeout or "5s"
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\telse'''
+if old not in text:
+    print('::error::未能匹配 util_xray.lua 中的 burstObservatory 代码块')
+    sys.exit(1)
+path.write_text(text.replace(old, new, 1), encoding='utf-8')
+print('  已为 util_xray.lua 添加可选 probeTimeout/probeSampling 支持')
+PY
+
 echo "== 3. 安装 PassWall2 依赖包 =="
 mkdir -p package/passwall2-deps
-for p in xray-core v2ray-geodata geoview; do
+for p in xray-core v2ray-geodata geoview chinadns-ng; do
     rm -rf "package/passwall2-deps/$p"
     cp -a "$WORK_TMP/passwall-packages/$p" "package/passwall2-deps/$p"
 done
 
-# 基础 feed 里有两个同名旧包：
+# 基础 feed 里有三个同名旧包：
 #   xray-core     1.8.3，低于当前 PassWall2 要求的 26.12.22
 #   v2ray-geodata 仍指向已经 404 的 2023 年数据文件
+#   chinadns-ng   2023.10.28，不支持新版 PassWall2 的 -C 配置文件参数（分流模式会每分钟崩溃）
 # feeds install 后它们会作为 package/feeds/packages/* 出现，必须先移除，
 # 否则与 package/passwall2-deps 中的同名包冲突。
 rm -rf package/feeds/*/xray-core
 rm -rf package/feeds/*/v2ray-geodata
 rm -rf package/feeds/*/geoview
+rm -rf package/feeds/*/chinadns-ng
 rm -rf package/feeds/*/luci-app-passwall2
 rm -rf package/feeds/*/luci-i18n-passwall2-*
 
@@ -195,7 +235,7 @@ forbid_pkg() {
 
 for p in \
     luci-app-passwall2 luci-i18n-passwall2-zh-cn \
-    xray-core geoview v2ray-geoip v2ray-geosite \
+    xray-core geoview v2ray-geoip v2ray-geosite chinadns-ng \
     tcping lyaml luci-compat luci-lib-jsonc \
     zram-swap kmod-zram; do
     require_pkg "$p"
@@ -221,24 +261,29 @@ if ! grep -q '^CONFIG_KERNEL_SWAP=y$' .config; then
 fi
 echo "  OK  CONFIG_KERNEL_SWAP"
 
-echo "== 9. 校验 PassWall2 与 Xray 版本匹配 =="
+echo "== 9. 校验 PassWall2 与 Xray / ChinaDNS-NG 版本匹配 =="
 python3 - <<'PY'
 import re
 from pathlib import Path
 
 xray_mk = Path('package/passwall2-deps/xray-core/Makefile').read_text(encoding='utf-8')
 min_lua = Path('package/luci-app-passwall2/luasrc/passwall2/util_xray.lua').read_text(encoding='utf-8')
+cdns_mk = Path('package/passwall2-deps/chinadns-ng/Makefile').read_text(encoding='utf-8')
 
 pkg_version = re.search(r'^PKG_VERSION:=(.+)$', xray_mk, re.M).group(1).strip()
 minimum = re.search(r'local xray_min_version\s*=\s*"([^"]+)"', min_lua).group(1)
+cdns_version = re.search(r'^PKG_VERSION:=(.+)$', cdns_mk, re.M).group(1).strip()
 print(f'  Xray 包版本: {pkg_version}')
 print(f'  PassWall2 最低要求: {minimum}')
+print(f'  ChinaDNS-NG 包版本: {cdns_version}')
 
 def ver(value):
     return tuple(int(x) for x in value.split('.'))
 
 if ver(pkg_version) < ver(minimum):
     raise SystemExit(f'Xray {pkg_version} 低于 PassWall2 要求的 {minimum}')
+if ver(cdns_version) < (2024, 1, 1):
+    raise SystemExit(f'ChinaDNS-NG {cdns_version} 过旧，不支持 PassWall2 的 -C 配置参数')
 PY
 
 echo "== DIY 完成 =="

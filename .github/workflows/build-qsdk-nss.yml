@@ -128,7 +128,7 @@ jobs:
 
           echo "== 必须进固件的包 =="
           for p in luci-app-passwall2 luci-i18n-passwall2-zh-cn \
-                   xray-core geoview v2ray-geoip v2ray-geosite \
+                   xray-core geoview v2ray-geoip v2ray-geosite chinadns-ng \
                    tcping lyaml zram-swap kmod-zram; do
             grep -q "^CONFIG_PACKAGE_${p}=y$" .config || {
               echo "::error::${p} 没有被选中"
